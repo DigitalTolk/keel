@@ -85,10 +85,10 @@ func TestProxyJumpToTarget(t *testing.T) {
 }
 
 func TestExpandHome(t *testing.T) {
-	if got := expandHome("/abs/path"); got != "/abs/path" {
+	if got := ExpandHome("/abs/path"); got != "/abs/path" {
 		t.Errorf("absolute path should be unchanged, got %q", got)
 	}
-	got := expandHome("~/x")
+	got := ExpandHome("~/x")
 	if strings.HasPrefix(got, "~") || !strings.HasSuffix(got, "/x") {
 		t.Errorf("~ should expand, got %q", got)
 	}

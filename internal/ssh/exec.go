@@ -2,8 +2,11 @@ package ssh
 
 import (
 	"bytes"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 	"time"
@@ -15,8 +18,9 @@ import (
 //
 // If Password is set, password authentication is used (replacing the sshpass
 // dependency). Otherwise KeyFiles (or, if empty, the user's default key at
-// ~/.ssh/id_ed25519 / id_rsa) are used. JumpHost, when set, is dialed first and
-// the final connection is tunneled through it (the -J equivalent).
+// ~/.ssh/id_ed25519 / id_rsa) are used; a leading ~ in a key file is expanded.
+// JumpHost, when set, is dialed first and the final connection is tunneled
+// through it (the -J equivalent).
 type DialOptions struct {
 	Password        string
 	KeyFiles        []string
@@ -36,8 +40,11 @@ func (o DialOptions) authMethods() ([]gossh.AuthMethod, error) {
 		return []gossh.AuthMethod{gossh.Password(o.Password)}, nil
 	}
 
+	// Key files the caller named must work, so every failure is reported. The
+	// default keys are only tried: one that is not there is skipped silently.
 	keyFiles := o.KeyFiles
-	if len(keyFiles) == 0 {
+	named := len(keyFiles) > 0
+	if !named {
 		home, err := os.UserHomeDir()
 		if err == nil {
 			for _, name := range []string{"id_ed25519", "id_rsa"} {
@@ -47,21 +54,38 @@ func (o DialOptions) authMethods() ([]gossh.AuthMethod, error) {
 	}
 
 	var signers []gossh.Signer
+	var failed []string
 	for _, kf := range keyFiles {
+		// A path from the guided form or --identity=~/key reaches us unexpanded.
+		kf = ExpandHome(kf)
 		data, err := os.ReadFile(kf)
 		if err != nil {
+			if named || !errors.Is(err, fs.ErrNotExist) {
+				failed = append(failed, err.Error())
+			}
 			continue
 		}
 		signer, err := gossh.ParsePrivateKey(data)
 		if err != nil {
+			failed = append(failed, fmt.Sprintf("parse %s: %v", kf, err))
 			continue
 		}
 		signers = append(signers, signer)
 	}
 	if len(signers) == 0 {
-		return nil, fmt.Errorf("no usable ssh credentials (set a password or provide a key file)")
+		if len(failed) > 0 {
+			return nil, fmt.Errorf("no usable ssh identity: %s", strings.Join(failed, "; "))
+		}
+		return nil, errors.New("no usable ssh credentials (set a password or an identity)")
 	}
 	return []gossh.AuthMethod{gossh.PublicKeys(signers...)}, nil
+}
+
+// IsPrivateKey reports whether data holds a PEM-armored private key (OpenSSH,
+// PKCS#1, PKCS#8 or EC, encrypted or not).
+func IsPrivateKey(data []byte) bool {
+	block, _ := pem.Decode(data)
+	return block != nil && strings.HasSuffix(block.Type, "PRIVATE KEY")
 }
 
 func (o DialOptions) clientConfig(user string) (*gossh.ClientConfig, error) {

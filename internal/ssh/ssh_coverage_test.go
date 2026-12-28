@@ -384,3 +384,138 @@ func TestUpsertKnownHostsLineWhitespaceFirstField(t *testing.T) {
 		t.Fatal("expected non-empty output")
 	}
 }
+
+// writeKeyAt generates an ed25519 private key and writes it in PEM form to path.
+func writeKeyAt(t *testing.T, path string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := gossh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A key file typed into the guided form arrives as "~/.ssh/name": no shell has
+// expanded it, so Dial has to.
+func TestDialExpandsTildeInKeyFile(t *testing.T) {
+	addr, _ := startTestServer(t, echoHandler)
+	tgt := dialTarget(t, addr, "bofh")
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeKeyAt(t, filepath.Join(home, ".ssh", "cicd"))
+
+	client, err := Dial(tgt, DialOptions{KeyFiles: []string{"~/.ssh/cicd"}, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial with ~/ key file: %v", err)
+	}
+	defer client.Close()
+	if out, err := client.Exec("whoami"); err != nil || out != "ran: whoami" {
+		t.Fatalf("Exec over key auth: out=%q err=%v", out, err)
+	}
+}
+
+func TestDialReportsMissingKeyFile(t *testing.T) {
+	tgt := Target{User: "bofh", Host: "127.0.0.1", Port: 1}
+	missing := filepath.Join(t.TempDir(), "nope")
+
+	_, err := Dial(tgt, DialOptions{KeyFiles: []string{missing}, Timeout: time.Second})
+	if err == nil {
+		t.Fatal("expected an error for a missing key file")
+	}
+	if !strings.Contains(err.Error(), missing) || !strings.Contains(err.Error(), "no such file") {
+		t.Errorf("error must name the key file and why it failed, got: %v", err)
+	}
+}
+
+func TestDialReportsUnparsableKeyFile(t *testing.T) {
+	tgt := Target{User: "bofh", Host: "127.0.0.1", Port: 1}
+	bad := filepath.Join(t.TempDir(), "bad")
+	if err := os.WriteFile(bad, []byte("not a private key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "nope")
+
+	_, err := Dial(tgt, DialOptions{KeyFiles: []string{bad, missing}, Timeout: time.Second})
+	if err == nil {
+		t.Fatal("expected an error for an unparsable key file")
+	}
+	if !strings.Contains(err.Error(), "parse "+bad) {
+		t.Errorf("error must name the unparsable key file, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), missing) {
+		t.Errorf("error must name every key file that failed, got: %v", err)
+	}
+}
+
+// With no key files given, the default keys are only tried: one that is not
+// there is not worth reporting.
+func TestDialNoDefaultKeys(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	tgt := Target{User: "bofh", Host: "127.0.0.1", Port: 1}
+
+	_, err := Dial(tgt, DialOptions{Timeout: time.Second})
+	if err == nil {
+		t.Fatal("expected an error with no password and no keys")
+	}
+	if !strings.Contains(err.Error(), "set a password or an identity") {
+		t.Errorf("error should say how to supply credentials, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "id_ed25519") {
+		t.Errorf("an absent default key should not be reported, got: %v", err)
+	}
+}
+
+// A default key that is there but cannot be used is the reason auth fails.
+func TestDialReportsUnusableDefaultKey(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	def := filepath.Join(home, ".ssh", "id_ed25519")
+	if err := os.MkdirAll(filepath.Dir(def), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(def, []byte("not a private key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt := Target{User: "bofh", Host: "127.0.0.1", Port: 1}
+
+	_, err := Dial(tgt, DialOptions{Timeout: time.Second})
+	if err == nil {
+		t.Fatal("expected an error for an unusable default key")
+	}
+	if !strings.Contains(err.Error(), "parse "+def) {
+		t.Errorf("error must name the unusable default key, got: %v", err)
+	}
+}
+
+func TestIsPrivateKey(t *testing.T) {
+	real, err := os.ReadFile(writeKeyFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"openssh private key", real, true},
+		{"encrypted pkcs8", pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: []byte("x")}), true},
+		{"pem public key", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("x")}), false},
+		{"authorized_keys line", []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 a@b\n"), false},
+		{"empty", nil, false},
+	}
+	for _, c := range cases {
+		if got := IsPrivateKey(c.data); got != c.want {
+			t.Errorf("IsPrivateKey(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
