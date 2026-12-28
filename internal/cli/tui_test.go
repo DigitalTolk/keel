@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -455,6 +457,34 @@ func TestProvisioningBoxKeepsAllSteps(t *testing.T) {
 	}
 }
 
+// TestProvisioningBoxScrollsToFitTerminal verifies the provisioning box tails
+// its content to the terminal height: with far more steps than fit on screen the
+// box never grows past the terminal, the latest lines stay visible, and the
+// earliest scroll off the top.
+func TestProvisioningBoxScrollsToFitTerminal(t *testing.T) {
+	m := newBootstrapModel(bootstrapFields{hosts: "web1"}, nil)
+	m = step(m, tea.WindowSizeMsg{Width: 120, Height: 20})
+	m.provisioning = true
+	m.ch = make(chan tea.Msg)
+
+	// Provision many hosts' worth of steps — far more than fit on a 20-row screen.
+	for h := 0; h < 30; h++ {
+		m = step(m, provisionLogMsg{fmt.Sprintf("web%d", h), "connecting", true})
+	}
+
+	out := m.viewProvisioning()
+	if rows := strings.Count(out, "\n") + 1; rows > 20 {
+		t.Errorf("provisioning view is %d rows, must fit the 20-row terminal", rows)
+	}
+	// The most recent host stays on screen; the earliest has scrolled off the top.
+	if !strings.Contains(out, "web29") {
+		t.Errorf("the most recent host must stay on screen, got:\n%s", out)
+	}
+	if strings.Contains(out, "web0") {
+		t.Errorf("the earliest host should have scrolled off the top, got:\n%s", out)
+	}
+}
+
 func TestTruncateStr(t *testing.T) {
 	if truncateStr("hello", 10) != "hello" {
 		t.Error("short string should be unchanged")
@@ -572,5 +602,57 @@ func TestProvisionStreamProvisionError(t *testing.T) {
 	msgs := drain(provisionStream(a, bootstrapParams{hosts: []string{"web1"}, user: "root", port: 22, adminUser: "bofh"}))
 	if d, ok := msgs[len(msgs)-1].(provisionDoneMsg); !ok || d.err == nil {
 		t.Fatalf("provision failure should end with an error done, got %#v", msgs[len(msgs)-1])
+	}
+}
+
+// A path typed into the form is not expanded by a shell, so "~/" has to be
+// expanded here.
+func TestToParamsExpandsTildeInPubkeyFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "keys.pub"), []byte("ssh-ed25519 ONE a@b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := (bootstrapFields{hosts: "web1", pubkeyFile: "~/keys.pub"}).toParams()
+	if err != nil {
+		t.Fatalf("toParams: %v", err)
+	}
+	if !slices.Equal(p.keys, []string{"ssh-ed25519 ONE a@b"}) {
+		t.Errorf("keys = %v", p.keys)
+	}
+}
+
+// The pubkey file's lines are appended to authorized_keys on every host, so a
+// private key entered there by mistake must never be read as a list of keys.
+func TestToParamsRejectsPrivateKeyAsPubkeyFile(t *testing.T) {
+	pf := filepath.Join(t.TempDir(), "id_ed25519")
+	private := pem.EncodeToMemory(&pem.Block{Type: "OPENSSH PRIVATE KEY", Bytes: []byte("secret")})
+	if err := os.WriteFile(pf, private, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := (bootstrapFields{hosts: "web1", pubkeyFile: pf}).toParams()
+	if err == nil {
+		t.Fatalf("a private key as pubkey file should error, got keys %v", p.keys)
+	}
+	if !strings.Contains(err.Error(), "private key") || !strings.Contains(err.Error(), pf) {
+		t.Errorf("error should name the file and say it is a private key, got: %v", err)
+	}
+}
+
+// "Key file" beside "Identity" reads as the private key; the field takes the
+// public keys to install, like --pubkey-file.
+func TestAdvancedFormLabelsPubkeyFile(t *testing.T) {
+	m := newBootstrapModel(bootstrapFields{hosts: "web1"}, nil)
+	m.advanced = true
+	m.rebuildOrder()
+
+	out := m.viewForm()
+	if !strings.Contains(out, "Pubkey file") {
+		t.Errorf("advanced options should label the pubkey file field, got:\n%s", out)
+	}
+	if strings.Contains(out, "Key file") {
+		t.Errorf("the ambiguous \"Key file\" label should be gone, got:\n%s", out)
 	}
 }

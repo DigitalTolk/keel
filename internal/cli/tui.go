@@ -83,6 +83,12 @@ const labelWidth = 15
 // committed to scrollback), so a chatty command never floods the screen.
 const stepOutputMax = 8
 
+// logChrome is how many terminal rows viewProvisioning spends on everything
+// around the log box (the title block, the box's own border, and the status
+// footer). The box tails its content to whatever height remains so it never
+// overflows the alt-screen, which has no native scrollback.
+const logChrome = 9
+
 // bootstrapModel is the guided TUI: a single-screen form that, on submit,
 // transitions in place to a live, scrolling provisioning log.
 type bootstrapModel struct {
@@ -107,9 +113,11 @@ type bootstrapModel struct {
 	canceled bool
 	params   bootstrapParams
 
-	// provisioning phase. One box holds every step: completed steps are frozen
+	// provisioning phase. One box holds the steps: completed steps are frozen
 	// into `committed`, and the current step streams below it with its output
 	// capped to stepOutputMax (so only the running command's output scrolls).
+	// The box tails to the terminal height, so with many hosts the earliest
+	// lines scroll off the top and the latest host stays on screen.
 	provisioning bool
 	finished     bool
 	runErr       error
@@ -446,13 +454,34 @@ func (m *bootstrapModel) freezeStep() {
 	m.curHeader, m.curOut = provisionLogMsg{}, nil
 }
 
-// provisionLines is everything shown in the box: all frozen step lines plus the
+// provisionLines is everything produced so far: all frozen step lines plus the
 // current step's header and its (capped) live output.
 func (m bootstrapModel) provisionLines() []provisionLogMsg {
 	lines := append([]provisionLogMsg{}, m.committed...)
 	if m.stepActive {
 		lines = append(lines, m.curHeader)
 		lines = append(lines, m.curOut...)
+	}
+	return lines
+}
+
+// logCapacity is how many log rows fit in the box given the terminal height, or
+// 0 when the size is not yet known (before the first WindowSizeMsg) — in which
+// case the box is not clamped.
+func (m bootstrapModel) logCapacity() int {
+	if m.height <= 0 {
+		return 0
+	}
+	return max(m.height-logChrome, 1)
+}
+
+// visibleLines is the tail of provisionLines that fits on screen: with more
+// steps than the terminal is tall, the earliest lines scroll off the top so the
+// latest host's output stays visible.
+func (m bootstrapModel) visibleLines() []provisionLogMsg {
+	lines := m.provisionLines()
+	if limit := m.logCapacity(); limit > 0 && len(lines) > limit {
+		lines = lines[len(lines)-limit:]
 	}
 	return lines
 }
@@ -484,7 +513,7 @@ func (m bootstrapModel) viewForm() string {
 		row(fcRootPassword, "Root password", m.rootPassword.View())
 		row(fcJump, "Jump host", m.jump.View())
 		row(fcIdentity, "Identity", m.identity.View())
-		row(fcPubkeyFile, "Key file", m.pubkeyFile.View())
+		row(fcPubkeyFile, "Pubkey file", m.pubkeyFile.View())
 	}
 	fmt.Fprintf(&b, "\n%s%s\n", m.pointer(fcSubmit), m.button())
 	if m.errMsg != "" {
@@ -512,12 +541,13 @@ func (m bootstrapModel) viewProvisioning() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n %s\n\n", styTitle.Render("keel bootstrap — provisioning"))
 
-	// One box holding every step (headers always kept; each command's output
-	// capped to ≤8 lines), clamped to a uniform width so nothing wraps.
+	// One box holding the steps (each command's output capped to ≤8 lines),
+	// clamped to a uniform width so nothing wraps and tailed to the terminal
+	// height so the box scrolls in place rather than overflowing the screen.
 	w := m.contentWidth()
 	cell := lipgloss.NewStyle().Width(w)
 	var lines []string
-	for _, l := range m.provisionLines() {
+	for _, l := range m.visibleLines() {
 		lines = append(lines, cell.Render(renderLog(l, w)))
 	}
 	if len(lines) == 0 {

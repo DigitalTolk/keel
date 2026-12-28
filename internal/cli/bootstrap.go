@@ -350,9 +350,13 @@ func splitList(s string) []string {
 func collectPubkeys(flags []string, file string) ([]string, error) {
 	keys := append([]string{}, flags...)
 	if file != "" {
-		data, err := os.ReadFile(file)
+		data, err := os.ReadFile(ssh.ExpandHome(file))
 		if err != nil {
 			return nil, fmt.Errorf("read pubkey file: %w", err)
+		}
+		// Every line of this file is appended to authorized_keys on the host.
+		if ssh.IsPrivateKey(data) {
+			return nil, fmt.Errorf("pubkey file %s is a private key", file)
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			if s := strings.TrimSpace(line); s != "" {

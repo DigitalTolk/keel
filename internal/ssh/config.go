@@ -67,7 +67,7 @@ func resolveHostFrom(r io.Reader, alias string) (HostConfig, error) {
 	if ids, _ := cfg.GetAll(alias, "IdentityFile"); len(ids) > 0 {
 		for _, id := range ids {
 			if id = strings.TrimSpace(id); id != "" {
-				hc.IdentityFiles = append(hc.IdentityFiles, expandHome(id))
+				hc.IdentityFiles = append(hc.IdentityFiles, ExpandHome(id))
 			}
 		}
 	}
@@ -75,8 +75,8 @@ func resolveHostFrom(r io.Reader, alias string) (HostConfig, error) {
 	return hc, nil
 }
 
-// expandHome expands a leading ~ to the user's home directory.
-func expandHome(p string) string {
+// ExpandHome expands a leading ~ to the user's home directory.
+func ExpandHome(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
 			return filepath.Join(home, strings.TrimPrefix(p, "~"))
