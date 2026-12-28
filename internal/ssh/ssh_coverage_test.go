@@ -419,7 +419,7 @@ func TestDialExpandsTildeInKeyFile(t *testing.T) {
 		t.Fatalf("Dial with ~/ key file: %v", err)
 	}
 	defer client.Close()
-	if out, err := client.Exec("whoami"); err != nil || out != "ran: whoami" {
+	if out, err := client.Exec("whoami", ""); err != nil || out != "ran: whoami" {
 		t.Fatalf("Exec over key auth: out=%q err=%v", out, err)
 	}
 }
